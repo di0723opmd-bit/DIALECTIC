@@ -36,8 +36,8 @@ v2.8 : défis résolus par Gemini Lite SEUL (aucun autre modèle, aucun second a
        fenêtres d'activité UTC 06-09, 11-14, 16-19, 21-00 (le reste du temps : lecture et découverte seulement, zéro
        appel LLM) ; horloges séparées pour les posts (1 / 30 min, 2 / h, 24 / jour) et les commentaires (1 / 15 min,
        4 / h, 48 / jour) ; budget Gemini 200 ;
-       Cohere (COHERE_API_KEY lue à chaque appel) en 3e position du triage et des réponses SEULEMENT, budget 25 appels
-       par jour UTC, suivi local ; mémoire de leçons 100 % locale (lessons.json, aucun appel LLM) ; démarrage à froid
+       Gemini (modèle des posts) en 3e position du triage et des réponses, OpenRouter en secours ultime (Cohere retiré) ;
+       mémoire de leçons 100 % locale (lessons.json, aucun appel LLM) ; démarrage à froid
        sans plantage (répertoire ou fichiers d'état absents ou corrompus), écritures atomiques.
 
 v2.7 : cadence plus active (1 envoi / 3 min au plus, 12 commentaires / h et 48 / jour, 1 post / 30 min, 2 / h et
@@ -328,9 +328,9 @@ def provider_key(name):
 # cooldown de Lite sur un post ne peut plus le rendre indisponible pour le défi qui suit (cause observée le 22/11 à
 # 23:10, où le 503 de Lite sur un post a envoyé le défi vers le secours OpenRouter). Groq prend le relais des posts.
 TASK_ROUTES = {
-    # Triage et réponses : Groq, puis Cohere en 3e position (Gemini Lite est réservé aux défis).
-    "triage": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
-    "reply": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
+    # Triage et réponses : Groq, puis Gemini (modèle des posts) en 3e position ; Cohere retiré. Gemini Lite reste réservé aux défis.
+    "triage": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("gemini", GEMINI_POST_MODEL)],
+    "reply": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("gemini", GEMINI_POST_MODEL)],
     "post": [("gemini", GEMINI_POST_MODEL), ("groq", GROQ_STRONG_MODEL)],
     # Défis : Gemini Lite SEUL dans la route principale (pas de consensus, pas de Groq). Si Lite échoue ou est
     # indisponible : un seul appel de secours OpenRouter (ci-dessous) tant que ENABLE_OPENROUTER est vrai ; sinon, ou si
@@ -342,6 +342,7 @@ TASK_ROUTES = {
 TASK_ROUTES_SECOURS = {
     "challenge": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
     "triage": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
+    "reply": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
 }
 
 # Noyau de communautés (déjà utilisé, connu pour exister).
@@ -5115,21 +5116,21 @@ def agent_loop():
         ", ".join(
             f"{name} {'clé ok' if provider_key(name) else ('absente (secours inactif)' if name == 'cohere' else 'CLÉ ABSENTE')}"
             for name in PROVIDER_KEYS
-            if name != "openrouter" or ENABLE_OPENROUTER
+            if name != "cohere" and (name != "openrouter" or ENABLE_OPENROUTER)
         ),
     )
     if ENABLE_OPENROUTER:
         logger.info(
-            "OpenRouter activé : secours ultime des défis et du tri (%s), un seul appel, jamais en première ligne%s",
+            "OpenRouter activé : secours ultime des défis, du tri et des réponses (%s), un seul appel, jamais en première ligne%s",
             TASK_ROUTES_SECOURS["challenge"][0][1],
             "" if provider_key("openrouter") else " | OPENROUTER_API_KEY absente : secours inutilisable",
         )
     else:
         logger.info("OpenRouter désactivé, en réserve")  # une seule fois ; plus aucun log OpenRouter ensuite
     logger.info(
-        "Modèles : posts %s (puis Groq strong), défis Gemini Lite %s (réservé aux défis), Groq %s / %s, Cohere %s (3e position "
-        "du tri et des réponses seulement, budget %s appels/jour UTC)",
-        GEMINI_POST_MODEL, GEMINI_LITE_MODEL, GROQ_STRONG_MODEL, GROQ_FAST_MODEL, COHERE_FAST_MODEL, COHERE_DAILY_BUDGET,
+        "Modèles : posts %s (puis Groq strong), défis Gemini Lite %s (réservé aux défis), triage et réponses : Groq %s / %s "
+        "puis Gemini %s (Cohere retiré), OpenRouter en secours ultime",
+        GEMINI_POST_MODEL, GEMINI_LITE_MODEL, GROQ_FAST_MODEL, GROQ_STRONG_MODEL, GEMINI_POST_MODEL,
     )
     logger.info(
         "Défis : Gemini Lite en premier (%s)%s | fenêtres d'activité UTC : %s | circuit breaker autonome "
@@ -5140,7 +5141,6 @@ def agent_loop():
     log_state_dir()
     log_breaker_state()
     log_lessons_state()
-    log_cohere_state()
     check_gemini_models()
     check_status()
     update_description_once()
@@ -5253,7 +5253,7 @@ if __name__ == "__main__":
         logger.warning("MOLTBOOK_API_KEY manquante : les actions Moltbook seront désactivées")
     if not GROQ_API_KEY:
         logger.warning(
-            "GROQ_API_KEY manquante : le tri et les réponses dépendront de Cohere (si sa clé est présente) ; "
+            "GROQ_API_KEY manquante : le tri et les réponses dépendront de Gemini (si sa clé est présente) ; "
             "les défis restent sur Gemini Lite"
         )
     if ENABLE_OPENROUTER and not OPENROUTER_API_KEY:
