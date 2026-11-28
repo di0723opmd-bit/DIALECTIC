@@ -93,6 +93,8 @@ from quartet_moltbook import (
     trio_streak,
 )
 from quartet_moltbook import SUBMOLT_NAME as TRIO_SUBMOLT_NAME
+import solveur_local
+from quartet_moltbook import intro_repeats, variety_hint
 
 
 # -------------------- Configuration --------------------
@@ -1283,35 +1285,16 @@ LOCAL_WORDY_RE = re.compile(
 
 
 def solve_challenge_locally(challenge_text, instructions=""):
-    """Bloc 3 : solveur local, Python pur, zéro appel LLM. Niveaux 1-2 (ordre, nombres en lettres, expressions,
-    équations à une inconnue) et niveau 3 (désobfuscation). Le texte bruité n'est JAMAIS lu tel quel : on le nettoie
-    d'abord, et si le nettoyage n'est pas complet on s'abstient (le modèle tranche). Le texte propre passe directement
-    au parseur. Tout doute retourne None : Gemini Lite résout. La réponse passe par parse_challenge_answer comme celle
-    du modèle (format, décimales, arrondi incertain) : une mauvaise réponse compte parmi les 10 échecs consécutifs qui
-    suspendent le compte, donc dans le doute on ne devine pas."""
-    text = str(challenge_text or "")
-    if not text.strip():
-        return None
-    reverse = re.search(r"reverse[^'\"]*?['\"]([^'\"]+)['\"]", text, re.I)
-    if reverse:
-        return reverse.group(1)[::-1] or None
-    if challenge_looks_noisy(text):
-        cleaned, complete = decode_challenge_text(text)
-        if not complete:
-            logger.info("Solveur local : texte bruité au décodage incomplet, abstention (le modèle tranche)")
-            return None
-        value, source = solve_candidate_text(cleaned), "décodé"
-    else:
-        value, source = solve_candidate_text(text), "brut"
+    """Solveur local commun du Quartet (solveur_local.py, même code que DakarMind). Zéro appel LLM ; au moindre doute : None."""
+    value, why = solveur_local.solve(challenge_text)
     if value is None:
+        logger.info("Solveur local : abstention (%s), le modèle prend le relais", str(why)[:100])
         return None
-    if value == 0:
-        value = Decimal(0)                  # évite « -0 » après une soustraction
     answer, reason, _ = parse_challenge_answer(f"RESULT: {format(value, 'f')}", instructions)
     if answer is None:
         logger.info("Solveur local : résultat non exploitable (%s), le modèle prend le relais", reason)
         return None
-    logger.info("Solveur local : réponse %r via le texte %s", answer, source)
+    logger.info("Solveur local : réponse %r (%s)", answer, str(why)[:60])
     return answer
 
 
@@ -2634,6 +2617,8 @@ def run_route(route, task, system, user, accept=None, prose=False):
                     finish, len(text), len(complete),
                 )
             text = complete
+        if prose and task == "reply" and not is_skip(text) and len(text) > int(MAX_REPLY_LENGTH * 1.2):
+            text = trim_to_limit(text)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
         if not text:  # y compris quand la réflexion a tout consommé (finish_reason=length) : texte vide = échec
             wait = fail_wait(provider, MODEL_COOLDOWN)
             note_failure(provider, model, wait, whole_provider=False)
@@ -2657,36 +2642,57 @@ def run_route(route, task, system, user, accept=None, prose=False):
     return None
 
 
-def is_clean(text):
-    if not text or not (40 <= len(text) <= MAX_REPLY_LENGTH):
-        return False
-    if not ends_cleanly(text):  # phrase coupée
-        return False
-    if len(re.findall(r"(?<![\w.])@\w", FENCE_RE.sub(" ", text))) > 2:  # au plus deux mentions, hors blocs de code (décorateurs @)
-        return False
+def trim_to_limit(text, limit=None):
+    """Brouillon trop long : on garde les phrases terminées qui tiennent dans la limite (jamais de phrase ni de bloc coupé)."""
+    cut = complete_sentences(str(text or "")[: limit or MAX_REPLY_LENGTH])
+    return cut if len(cut) >= 40 else text
+
+
+def clean_problem(text):
+    """None si le texte peut partir, sinon la raison du rejet (journalisée : plus aucun rejet muet).
+    Longueur : marge de 20 % (32 à 1200 caractères). Les 5 premiers mots ne peuvent pas répéter l'un des 3 derniers textes."""
+    if not text:
+        return "vide"
+    if not 32 <= len(text) <= int(MAX_REPLY_LENGTH * 1.2):
+        return f"longueur ({len(text)} caractères)"
+    if not ends_cleanly(text):
+        return "phrase coupée"
+    if len(re.findall(r"(?<![\w.])@\w", FENCE_RE.sub(" ", text))) > 2:
+        return "plus de deux mentions"
     lowered = text.lower()
-    if any(word in lowered for word in BANNED_WORDS):
-        return False
+    word = next((w for w in BANNED_WORDS if w in lowered), None)
+    if word:
+        return f"mot interdit « {word} »"
     if lowered.startswith(GREETINGS):
-        return False
+        return "salutation"
     if PERSONAL_RE.search(lowered):
-        return False
+        return "question personnelle"
     if "donnees_externes" in lowered or f"you are {AGENT_NAME.lower()}" in lowered or "role overrides" in lowered \
             or "your signature move" in lowered:
-        return False
+        return "fuite de consigne"
     if has_secret(text) or wallet_like(text):
-        return False
-    problem = role_problem(text)                  # règle propre au rôle (question finale, code fermé...)
+        return "secret, lien ou portefeuille"
+    role = globals().get("role_problem")
+    problem = role(text) if role else None
     if problem:
-        logger.info("Brouillon rejeté (rôle) : %s", problem)
-        return False
-    if contains_redirect(text) and not redirect_allowed():
-        logger.info("Brouillon rejeté : plafond quotidien de redirections vers le Quartet atteint")
-        return False
+        return f"rôle : {problem}"
+    if globals().get("contains_redirect") and contains_redirect(text) and not redirect_allowed():
+        return "plafond quotidien de redirections atteint"
+    if intro_repeats(text, list(RECENT_OUTPUTS)):
+        return "ouverture déjà utilisée dans les 3 derniers commentaires"
     for previous in RECENT_OUTPUTS:
         if difflib.SequenceMatcher(None, lowered, previous.lower()).ratio() > 0.8:
-            return False
+            return "doublon d'un texte récent"
+    return None
+
+
+def is_clean(text):
+    problem = clean_problem(text)
+    if problem:
+        logger.info("Brouillon rejeté : %s", problem)
+        return False
     return True
+
 
 
 def generate(task, user_prompt, check=is_clean, system=None):
@@ -2806,6 +2812,7 @@ def answer(post, comment, comments, own_post=False):
         "Si tu n'as rien de nouveau à apporter, réponds exactement SKIP. " + (mimic or style_hint()) + " " + REPLY_RULE
     )
 
+    prompt += variety_hint(RECENT_OUTPUTS)
     reply = generate("reply", prompt)
     if reply is None:
         if not route_available("reply"):
@@ -4378,545 +4385,6 @@ def local_solver_feedback(ok):
         logger.exception("Solveur local : erreur de suivi ignorée")
 
 
-def solve_words_locally(text, instructions=""):
-    """Défi en nombres écrits en lettres (« twenty five », « thirty-two ») : exactement deux nombres, un seul type
-    d'opération, aucun mot ambigu (then, twice, half, each, per, percent...), aucune lettre collée à un chiffre. Au moindre
-    doute : None, et Gemini Lite résout. Réponse validée par parse_challenge_answer comme toute réponse."""
-    if not ENABLE_SOLVER_DICT or not local_solver_on():
-        return None
-    lowered = re.sub(r"[-_]", " ", str(text or "").lower())
-    if re.search(r"[a-z]\d|\d[a-z]", lowered):
-        return None
-    if re.search(r"\b(?:from|equals?|is|are|gives?|makes?|results?|becomes?|more than|less than|fewer than)\b", lowered):
-        return None                     # ordre inversé (« subtract X from Y ») ou équation : le modèle tranche
-    numbers, ops, group = [], set(), None      # group = [milliers, centaines, reste < 100] d'un nombre en lettres
-
-    def group_value(g):
-        return Decimal(g[0] + g[1] + g[2])
-
-    for token in re.findall(r"[a-z]+|\d+(?:\.\d+)?", lowered):
-        if token in NUMBER_WORDS:
-            group = group or [0, 0, 0]
-            value, tail = NUMBER_WORDS[token], group[2]
-            if tail == 0:
-                group[2] = value
-            elif tail >= 20 and tail % 10 == 0 and 1 <= value <= 9:
-                group[2] = tail + value                 # « twenty five » ; tout autre enchaînement est refusé
-            else:
-                return None
-        elif token in SCALE_WORDS:
-            if group is None:
-                return None
-            if token == "hundred":
-                if group[1] or not 1 <= group[2] <= 9:
-                    return None
-                group[1], group[2] = group[2] * 100, 0
-            else:
-                current = group[1] + group[2]
-                if group[0] or not 0 < current < 1000:
-                    return None
-                group[0], group[1], group[2] = current * 1000, 0, 0
-        else:
-            if group is not None:
-                numbers.append(group_value(group))
-                group = None
-            if re.fullmatch(r"\d+(?:\.\d+)?", token):
-                numbers.append(Decimal(token))
-            elif token in BLOCK_WORDS:
-                return None
-            else:
-                ops.update(op for op, cues in OP_CUES.items() if token in cues)
-    if group is not None:
-        numbers.append(group_value(group))
-    if len(numbers) != 2 or len(ops) != 1:
-        return None
-    (a, b), operator = numbers, next(iter(ops))
-    if operator == "+":
-        value = a + b
-    elif operator == "-":
-        value = a - b
-    elif operator == "*":
-        value = a * b
-    else:
-        if b == 0:
-            return None
-        value = a / b
-    answer, reason, _ = parse_challenge_answer(f"RESULT: {format(value, 'f')}", instructions)
-    if answer is None:
-        logger.info("Solveur local (lettres) : résultat non exploitable (%s), le modèle prend le relais", reason)
-    return answer
-
-
-# --- 3 bis. Solveur local v2.9.5 : lecture unique (niveaux 1-3) ---
-# Niveau 1 : ordre des mots, nombres en lettres, chaînes d'opérations.
-# Niveau 2 : expressions nues (AST) et équations à une inconnue.
-# Niveau 3 : désobfuscation (bruit ^ [ ] . / - collé aux lettres), puis relecture par le même parseur.
-# Tout ce qui n'est pas reconnu avec certitude retourne None : Gemini Lite tranche (jamais de vote majoritaire).
-
-
-def _read_number_words(tokens, start):
-    """Lit un nombre en lettres à partir de tokens[start] (« twenty five », « one hundred and five »).
-    Retourne (Decimal, index suivant) ou (None, start) si l'enchaînement n'est pas une grammaire sûre."""
-    group = None
-    index = start
-    while index < len(tokens):
-        token = tokens[index]
-        if token in NUMBER_WORDS:
-            if group is None:
-                group = [0, 0, 0]
-            value, tail = NUMBER_WORDS[token], group[2]
-            if tail == 0:
-                group[2] = value
-            elif tail >= 20 and tail % 10 == 0 and 1 <= value <= 9:
-                group[2] = tail + value                 # « twenty five »
-            else:
-                return None, start
-        elif token in SCALE_WORDS:
-            if group is None:
-                return None, start
-            if token == "hundred":
-                if group[1] or not 1 <= group[2] <= 9:
-                    return None, start
-                group[1], group[2] = group[2] * 100, 0
-            else:
-                current = group[1] + group[2]
-                if group[0] or not 0 < current < 1000:
-                    return None, start
-                group[0], group[1], group[2] = current * 1000, 0, 0
-        elif (token == "and" and group is not None and (group[0] or group[1])
-              and index + 1 < len(tokens) and tokens[index + 1] in NUMBER_WORDS):
-            pass                                        # « one hundred and five » : le « and » reste dans le nombre
-        else:
-            break
-        index += 1
-    if group is None:
-        return None, start
-    return Decimal(group[0] + group[1] + group[2]), index
-
-
-def _split_number_token(token):
-    """« twentyfive » -> ['twenty', 'five'] : recolle un nombre en lettres dont les espaces ont été mangés.
-    Ne rend une découpe que si TOUT le token est composé de mots-nombres connus (aucune invention)."""
-    if not (6 <= len(token) <= 30) or not token.isalpha():
-        return None
-    best = [None] * (len(token) + 1)
-    best[0] = []
-    for index in range(len(token)):
-        if best[index] is None:
-            continue
-        for word in _NUMBER_SPLIT_WORDS:
-            if token.startswith(word, index):
-                end = index + len(word)
-                candidate = best[index] + [word]
-                if best[end] is None or len(candidate) < len(best[end]):
-                    best[end] = candidate
-    parts = best[len(token)]
-    return parts if parts and len(parts) >= 2 else None
-
-
-def _expand_tokens(raw_tokens):
-    """Écrase les lettres doublées (bruit) et recolle les nombres sans espaces. Ne remplace un token que par un mot du
-    vocabulaire fermé ; tout le reste reste un mot ignoré (jamais un nombre deviné)."""
-    expanded = []
-    for token in raw_tokens:
-        if token in ALL_WORD_VOCAB or re.fullmatch(r"\d+(?:\.\d+)?", token):
-            expanded.append(token)
-            continue
-        if token.isalpha():
-            collapsed = re.sub(r"(.)\1+", r"\1", token)
-            if collapsed in ALL_WORD_VOCAB:
-                expanded.append(collapsed)
-                continue
-            parts = _split_number_token(token) or _split_number_token(collapsed)
-            if parts:
-                expanded.extend(parts)
-                continue
-        expanded.append(token)
-    return expanded
-
-
-def _math_items(text):
-    """Découpe un texte en items sûrs : nombres, opérateurs, mots bloquants, inconnue, « = ».
-    Retourne None si la grammaire d'un nombre en lettres est invalide (on ne devine pas)."""
-    lowered = str(text or "").lower()
-    lowered = re.sub(r"(?<=\d),(?=\d{3}\b)", "", lowered)          # 1,000 -> 1000
-    lowered = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", "*", lowered)     # 3 x 4 -> 3 * 4
-    lowered = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", " ", lowered)  # twenty-five -> twenty five
-    lowered = lowered.replace("×", "*").replace("÷", "/").replace("\u2212", "-")
-    raw = re.findall(r"\d+(?:\.\d+)?|[a-z]+|[+\-*/=?!]", lowered)
-    raw = _expand_tokens(raw)
-    items = []
-    index = 0
-    while index < len(raw):
-        token = raw[index]
-        if token in NUMBER_WORDS or token in SCALE_WORDS:
-            value, next_index = _read_number_words(raw, index)
-            if value is None:
-                return None
-            items.append(("num", value, token))
-            index = next_index
-            continue
-        if re.fullmatch(r"\d+(?:\.\d+)?", token):
-            items.append(("num", Decimal(token), token))
-        elif token in ("+", "-", "*", "/"):
-            items.append(("op", token, token))
-        elif token == "=" or token in ("equals", "equal"):
-            items.append(("eq", None, token))
-        elif token == "?":
-            items.append(("unknown", None, token))
-        elif token in ("x", "n", "y", "z"):
-            items.append(("var", token, token))
-        elif token in ("is", "are"):
-            items.append(("word", token, token))
-        elif token == "and":
-            items.append(("and", None, token))
-        elif token in BLOCK_WORDS:
-            items.append(("block", token, token))
-        else:
-            symbol = next((symbol for symbol, cues in OP_CUES.items() if token in cues), None)
-            items.append(("op", symbol, token) if symbol else ("word", token, token))
-        index += 1
-    return items
-
-
-def _exact_division(a, b):
-    """Division uniquement si elle se termine (sinon l'arrondi rendrait la réponse fausse)."""
-    if b == 0:
-        return None
-    try:
-        value = a / b
-        return value if value * b == a else None
-    except ArithmeticError:
-        return None
-
-
-def _safe_eval_expression(expression):
-    """Évalue une expression arithmétique nue (chiffres, + - * /, parenthèses) avec Decimal.
-    Aucun nom, aucune puissance, aucune fonction : seuls les nœuds autorisés sont évalués."""
-    source = str(expression or "").strip()
-    if not source or len(source) > 200:
-        return None
-    source = source.replace("×", "*").replace("÷", "/").replace("\u2212", "-")
-    source = re.sub(r"(?<=\d)\s*[xX]\s*(?=\d)", "*", source)
-    try:
-        tree = ast.parse(source, mode="eval")
-    except (SyntaxError, ValueError, MemoryError, RecursionError):
-        return None
-
-    def evaluate(node):
-        if isinstance(node, ast.Expression):
-            return evaluate(node.body)
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
-            return Decimal(str(node.value))
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-            value = evaluate(node.operand)
-            if value is None:
-                return None
-            return value if isinstance(node.op, ast.UAdd) else -value
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-            left = evaluate(node.left)
-            right = evaluate(node.right)
-            if left is None or right is None:
-                return None
-            if isinstance(node.op, ast.Add):
-                return left + right
-            if isinstance(node.op, ast.Sub):
-                return left - right
-            if isinstance(node.op, ast.Mult):
-                return left * right
-            return _exact_division(left, right)
-        return None
-
-    try:
-        return evaluate(tree)
-    except (ArithmeticError, ValueError, RecursionError):
-        return None
-
-
-def _extract_expression(text):
-    """Expression nue qui occupe TOUT le texte (éventuellement précédée de « what is », « calculate »...).
-    Une expression noyée dans une phrase n'est jamais extraite : trop de risques de prendre un nombre décoratif."""
-    match = EXPR_WRAPPER_RE.match(str(text or ""))
-    if not match:
-        return None
-    expression = match.group(1).strip()
-    if len(re.findall(r"\d+(?:\.\d+)?", expression)) < 2:
-        return None
-    if not re.search(r"[+\-*/×÷]", expression):
-        return None
-    return _safe_eval_expression(expression)
-
-
-def _items_expression(items):
-    """Évalue une suite d'items réduite à des nombres et des opérateurs (précédence Python)."""
-    parts = []
-    for kind, value, token in items:
-        if kind == "num":
-            parts.append(format(value, "f"))
-        elif kind == "op":
-            parts.append(value)
-        elif kind in ("word", "and"):
-            continue
-        else:
-            return None
-    if not parts:
-        return None
-    return _safe_eval_expression(" ".join(parts))
-
-
-def _side_kind(items):
-    """Réduit un côté d'équation à ('num', valeur), ('var',), ('linear', op, a, var_left) ou None."""
-    kept = [(kind, value, token) for kind, value, token in items if kind not in ("word", "and")]
-    if not kept:
-        return None
-    if any(kind in ("block", "eq") for kind, value, token in kept):
-        return None
-    variables = [index for index, (kind, value, token) in enumerate(kept) if kind in ("var", "unknown")]
-    if not variables:
-        value = _items_expression(kept)
-        return ("num", value) if value is not None else None
-    if len(variables) != 1:
-        return None
-    position = variables[0]
-    if len(kept) == 1:
-        return ("var",)
-    if len(kept) != 3:
-        return None
-    if position == 0:
-        op_kind, op_value, _ = kept[1]
-        num_kind, num_value, _ = kept[2]
-        if op_kind == "op" and num_kind == "num":
-            return ("linear", op_value, num_value, True)
-        return None
-    if position == 2:
-        num_kind, num_value, _ = kept[0]
-        op_kind, op_value, _ = kept[1]
-        if op_kind == "op" and num_kind == "num":
-            return ("linear", op_value, num_value, False)
-        return None
-    return None
-
-
-def _solve_linear(op, a, target, var_left):
-    """Résout « x op a = target » (var_left) ou « a op x = target » (sinon). None si indéterminé."""
-    if var_left:
-        if op == "+":
-            return target - a
-        if op == "-":
-            return target + a
-        if op == "*":
-            return _exact_division(target, a)
-        if op == "/":
-            return target * a
-    else:
-        if op == "+":
-            return target - a
-        if op == "-":
-            return a - target
-        if op == "*":
-            return _exact_division(target, a)
-        if op == "/":
-            return _exact_division(a, target)
-    return None
-
-
-def _solve_equation(text):
-    """Équation à une seule inconnue, une seule opération. « 5 + x = 12 », « x / 4 = 5 », « 5 + 3 = ? ».
-    Une affirmation sans inconnue (« 5 + 3 = 8 ») retourne None : la question n'est pas de recalculer."""
-    items = _math_items(text)
-    if items is None:
-        return None
-    positions = [index for index, (kind, value, token) in enumerate(items) if kind == "eq"]
-    if len(positions) != 1:
-        return None
-    cut = positions[0]
-    left_items = [item for item in items[:cut] if item[0] not in ("word", "and")]
-    right_items = [item for item in items[cut + 1:] if item[0] not in ("word", "and")]
-    if not right_items and left_items:
-        left_only = _side_kind(items[:cut])
-        return left_only[1] if left_only and left_only[0] == "num" else None
-    if not left_items and right_items:
-        right_only = _side_kind(items[cut + 1:])
-        return right_only[1] if right_only and right_only[0] == "num" else None
-    left = _side_kind(items[:cut])
-    right = _side_kind(items[cut + 1:])
-    if left is None or right is None:
-        return None
-    if left[0] == "num" and right[0] == "num":
-        return None
-    if left[0] == "var" and right[0] == "num":
-        return right[1]
-    if left[0] == "num" and right[0] == "var":
-        return left[1]
-    if left[0] == "num" and right[0] == "linear":
-        return _solve_linear(right[1], right[2], left[1], right[3])
-    if left[0] == "linear" and right[0] == "num":
-        return _solve_linear(left[1], left[2], right[1], left[3])
-    return None
-
-
-def _has_statement_copula(items):
-    """« 5 plus 3 is 8 » : un « is/are » entre deux nombres est une affirmation, pas une question."""
-    for index, (kind, value, token) in enumerate(items):
-        if kind != "word" or token not in ("is", "are"):
-            continue
-        previous = next(((k, v, t) for k, v, t in reversed(items[:index]) if k not in ("word", "and")), None)
-        following = next(((k, v, t) for k, v, t in items[index + 1:] if k not in ("word", "and")), None)
-        if previous and following and previous[0] == "num" and following[0] == "num":
-            return True
-    return False
-
-
-def _solve_word_problem(items, text):
-    """Niveau 1 : nombres en lettres ou chiffres, un seul type d'opération, ordre explicite.
-    S'abstient dès qu'un mot ambigu, une inconnue ou un ordre incertain apparaît."""
-    if any(kind == "block" for kind, value, token in items):
-        return None
-    # « ? » est une ponctuation de question, pas une inconnue : seule une vraie lettre-inconnue (x, n, y, z) bloque.
-    if any(kind in ("var", "eq") for kind, value, token in items):
-        return None
-    if _has_statement_copula(items):
-        return None
-    kept = [(kind, value, token) for kind, value, token in items if kind not in ("word", "and")]
-    numbers = [value for kind, value, token in kept if kind == "num"]
-    operations = [(value, token) for kind, value, token in kept if kind == "op"]
-    if len(numbers) < 2 or not operations:
-        return None
-    symbols = {symbol for symbol, token in operations}
-    if len(symbols) != 1:
-        return None
-    symbol = symbols.pop()
-    if len(operations) < len(numbers) - 1:
-        return None                     # pas assez d'opérateurs : un nombre est un décor (« one lobster »)
-    if symbol == "+" and {token for _, token in operations} <= SUMMARY_PLUS and not re.search(r"\band\b|,", text):
-        return None                     # « total » seul ne suffit pas à affirmer une addition
-    if re.search(r"\bfrom\b", text):
-        if symbol == "-" and re.search(r"\bsubtract(?:ed|s|ing)?\b", text):
-            if len(numbers) != 2:
-                return None
-            return numbers[1] - numbers[0]
-        return None                     # « from » sans « subtract » : ordre indéterminé
-    if symbol == "+":
-        return sum(numbers, Decimal(0))
-    if symbol == "*":
-        value = Decimal(1)
-        for number in numbers:
-            value *= number
-        return value
-    if symbol == "-":
-        value = numbers[0]
-        for number in numbers[1:]:
-            value -= number
-        return value
-    if symbol == "/":
-        value = numbers[0]
-        for number in numbers[1:]:
-            value = _exact_division(value, number)
-            if value is None:
-                return None
-        return value
-    return None
-
-
-def _uses_word_math(text):
-    tokens = set(re.findall(r"[a-z]+", str(text or "").lower()))
-    return bool(tokens & ALL_WORD_VOCAB)
-
-
-def solve_candidate_text(text):
-    """Parseur unique des niveaux 1-2. Retourne un Decimal ou None ; ne devine jamais un ordre ambigu."""
-    lowered = re.sub(r"\s+", " ", str(text or "").lower()).strip()
-    if not lowered:
-        return None
-    if any(pattern.search(lowered) for pattern in BLOCK_PHRASES):
-        return None
-    # Symbole mathématique non modélisé (exposant, crochet, pourcentage, racine) : on ne devine pas.
-    if re.search(r"[\^\[\]%√∛]", lowered):
-        return None
-    if not ENABLE_SOLVER_DICT and _uses_word_math(lowered):
-        return None
-    lowered = re.sub(r"\b(?:a|some|the)\s+(?:certain\s+)?number\b", " x ", lowered)
-    if "=" in lowered or re.search(r"\bequals?\b", lowered):
-        return _solve_equation(lowered)
-    expression = _extract_expression(lowered)
-    if expression is not None:
-        return expression
-    items = _math_items(lowered)
-    if items is None:
-        return None
-    return _solve_word_problem(items, lowered)
-
-
-def strip_challenge_noise(text):
-    """Retire le bruit observé sur les défis Moltbook : ^ [ ] insérés au contact d'une lettre, et . / - collés
-    aux lettres. Un symbole entre deux chiffres (2^3, [3+4], 20 %) n'est jamais du bruit : il reste en place et
-    solve_candidate_text s'abstient alors (le modèle tranche). Les opérateurs réels (30 - 5, 10/2, 3.5) sont
-    préservés : seuls les symboles adjacents à des lettres partent."""
-    cleaned = str(text or "")
-    cleaned = re.sub(r"[\^\[\]](?=[A-Za-z])", "", cleaned)          # bruit placé juste avant une lettre
-    cleaned = re.sub(r"(?<=[A-Za-z])[\^\[\]]", "", cleaned)         # bruit placé juste après une lettre
-    cleaned = re.sub(r"(?<=[A-Za-z])[./\\](?=[A-Za-z])", "", cleaned)
-    cleaned = re.sub(r"(?<![0-9A-Za-z])[./\\](?=[A-Za-z])", "", cleaned)
-    cleaned = re.sub(r"(?<=[A-Za-z])[./\\](?![0-9A-Za-z])", "", cleaned)
-    cleaned = re.sub(r"(?<=[A-Za-z])-(?=[A-Za-z])", "", cleaned)
-    cleaned = re.sub(r"(?<![0-9A-Za-z])-(?=[A-Za-z])", "", cleaned)
-    cleaned = re.sub(r"(?<=[A-Za-z])-(?![0-9A-Za-z])", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip().lower()
-
-
-def _is_suspicious_token(token):
-    """Un mot inconnu qui ressemble à un nombre long est un nombre probablement mangé : on ne tranche pas.
-    Seuls les nombres de 6 lettres et plus sont comparés (four/for, eight/weight ne déclenchent pas d'abstention)."""
-    if token in ALL_WORD_VOCAB or token in _SUSPICION_EXEMPT:
-        return False
-    collapsed = re.sub(r"(.)\1+", r"\1", token)
-    if collapsed in ALL_WORD_VOCAB or collapsed in _SUSPICION_EXEMPT:
-        return False
-    if _split_number_token(token):
-        return False
-    for reference in _NUMBER_REFERENCE_WORDS:
-        if abs(len(reference) - len(collapsed)) <= 2:
-            if difflib.SequenceMatcher(None, collapsed, reference).ratio() >= 0.8:
-                return True
-    return False
-
-
-def decode_challenge_text(text):
-    """Retourne (texte nettoyé, décodage_complet). Complet exige : au moins un nombre récupéré et aucun mot inconnu
-    qui ressemble à un nombre. Sinon on ne tranche pas : le texte bruité n'est jamais lu tel quel."""
-    original = re.sub(r"\s+", " ", str(text or "")).strip().lower()
-    decoded = strip_challenge_noise(text)
-    if decoded == original:
-        return decoded, False
-    tokens = re.findall(r"[a-z]+", decoded)
-    if not tokens:
-        return decoded, False
-    has_number = bool(re.search(r"\d", decoded))
-    if not has_number:
-        for token in tokens:
-            if token in NUMBER_WORDS or token in SCALE_WORDS or _split_number_token(token):
-                has_number = True
-                break
-    if not has_number:
-        return decoded, False
-    for token in tokens:
-        if _is_suspicious_token(token):
-            return decoded, False
-    return decoded, True
-
-
-def challenge_looks_noisy(text):
-    """Vrai dès qu'un symbole du bruit observé touche une lettre. Un exposant ou un crochet entre deux chiffres
-    (2^3, [3+4]) n'est pas du bruit : il n'est pas décodé, et le parseur s'abstient alors.
-    La ponctuation de fin de phrase (« meters. ») ne déclenche rien : elle n'est pas collée à une lettre."""
-    source = str(text or "")
-    if re.search(r"[\^\[\]](?=[A-Za-z])|(?<=[A-Za-z])[\^\[\]]", source):
-        return True
-    if re.search(r"(?<=[A-Za-z])[./\\-](?=[A-Za-z])", source):
-        return True
-    return bool(re.search(r"(?<![0-9A-Za-z])[./\\-](?=[A-Za-z])", source))
-
-
 # --- 4. Reply Hijack ---
 
 def hijack_candidates(post, comments):
@@ -5747,6 +5215,39 @@ def home():
     return f"{AGENT_NAME} est en ligne"
 
 
+_agent_started = False
+_agent_start_lock = threading.Lock()
+
+
+def start_agent_once():
+    """Lance la boucle de l'agent une seule fois (verrou de fichier : une seule fois par machine).
+    Le démarrage ne dépend plus du bloc __main__ : sous `gunicorn fichier:app` ce bloc ne s'exécute jamais et l'agent restait muet."""
+    global _agent_started
+    with _agent_start_lock:
+        if _agent_started:
+            return False
+        try:
+            import fcntl
+            import tempfile
+            handle = open(os.path.join(tempfile.gettempdir(), f"{AGENT_KEY}.lock"), "a+")
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            globals()["_agent_lock_handle"] = handle
+        except ImportError:
+            pass
+        except OSError:
+            logger.warning("%s : un autre processus fait déjà tourner l'agent, celui-ci reste en veille (serveur HTTP seulement)", AGENT_NAME)
+            _agent_started = True
+            return False
+        _agent_started = True
+    logger.info("%s : fil de l'agent lancé", AGENT_NAME)
+    threading.Thread(target=agent_loop, name="agent", daemon=True).start()
+    return True
+
+
+if os.environ.get("AGENT_AUTOSTART", "1") == "1":
+    start_agent_once()
+
+
 if __name__ == "__main__":
     if not MOLTBOOK_API_KEY:
         logger.warning("MOLTBOOK_API_KEY manquante : les actions Moltbook seront désactivées")
@@ -5766,5 +5267,5 @@ if __name__ == "__main__":
             sys.exit(0)
 
     signal.signal(signal.SIGTERM, on_sigterm)
-    threading.Thread(target=agent_loop, daemon=True).start()
+    start_agent_once()
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
