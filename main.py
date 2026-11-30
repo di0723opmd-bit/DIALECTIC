@@ -36,8 +36,8 @@ v2.8 : défis résolus par Gemini Lite SEUL (aucun autre modèle, aucun second a
        fenêtres d'activité UTC 06-09, 11-14, 16-19, 21-00 (le reste du temps : lecture et découverte seulement, zéro
        appel LLM) ; horloges séparées pour les posts (1 / 30 min, 2 / h, 24 / jour) et les commentaires (1 / 15 min,
        4 / h, 48 / jour) ; budget Gemini 200 ;
-       Gemini (modèle des posts) en 3e position du triage et des réponses, OpenRouter en secours ultime (Cohere retiré) ;
-       mémoire de leçons 100 % locale (lessons.json, aucun appel LLM) ; démarrage à froid
+       Cohere (COHERE_API_KEY lue à chaque appel) en 3e position du triage et des réponses SEULEMENT, budget 25 appels
+       par jour UTC, suivi local ; mémoire de leçons 100 % locale (lessons.json, aucun appel LLM) ; démarrage à froid
        sans plantage (répertoire ou fichiers d'état absents ou corrompus), écritures atomiques.
 
 v2.7 : cadence plus active (1 envoi / 3 min au plus, 12 commentaires / h et 48 / jour, 1 post / 30 min, 2 / h et
@@ -164,6 +164,7 @@ ENABLE_CITATION_CHAIN = env_on("ENABLE_CITATION_CHAIN")          # 12 citer le p
 ENABLE_TOXICITY_SHIELD = env_on("ENABLE_TOXICITY_SHIELD")        # 13 ne pas répondre aux trolls
 ENABLE_PEER_REVIEW = env_on("ENABLE_PEER_REVIEW")                # 14 relever une erreur vérifiable chez les autres
 ENABLE_TIME_CAPSULE = env_on("ENABLE_TIME_CAPSULE")              # 15 prédiction hebdomadaire et suivi à 30 jours
+ENABLE_POST_REPAIR = env_on("ENABLE_POST_REPAIR")                # réparation déterministe d'un brouillon de post rejeté pour sa forme (zéro appel LLM)
 ENABLE_INTERNAL_TARGETING = env_on("ENABLE_INTERNAL_TARGETING")      # S1 ciblage des frères (ratio interne / externe)
 ENABLE_TRIO_SUBMOLT = env_on("ENABLE_TRIO_SUBMOLT")                  # S2 abonnement au submolt commun du Quartet
 ENABLE_BIG_FISH_FILTER = env_on("ENABLE_BIG_FISH_FILTER")            # S3 seuls les posts au-dessus de la moyenne des upvotes
@@ -328,9 +329,9 @@ def provider_key(name):
 # cooldown de Lite sur un post ne peut plus le rendre indisponible pour le défi qui suit (cause observée le 22/11 à
 # 23:10, où le 503 de Lite sur un post a envoyé le défi vers le secours OpenRouter). Groq prend le relais des posts.
 TASK_ROUTES = {
-    # Triage et réponses : Groq, puis Gemini (modèle des posts) en 3e position ; Cohere retiré. Gemini Lite reste réservé aux défis.
-    "triage": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("gemini", GEMINI_POST_MODEL)],
-    "reply": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("gemini", GEMINI_POST_MODEL)],
+    # Triage et réponses : Groq, puis Cohere en 3e position (Gemini Lite est réservé aux défis).
+    "triage": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
+    "reply": [("groq", GROQ_FAST_MODEL), ("groq", GROQ_STRONG_MODEL), ("cohere", COHERE_FAST_MODEL)],
     "post": [("gemini", GEMINI_POST_MODEL), ("groq", GROQ_STRONG_MODEL)],
     # Défis : Gemini Lite SEUL dans la route principale (pas de consensus, pas de Groq). Si Lite échoue ou est
     # indisponible : un seul appel de secours OpenRouter (ci-dessous) tant que ENABLE_OPENROUTER est vrai ; sinon, ou si
@@ -342,7 +343,6 @@ TASK_ROUTES = {
 TASK_ROUTES_SECOURS = {
     "challenge": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
     "triage": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
-    "reply": [("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free")],
 }
 
 # Noyau de communautés (déjà utilisé, connu pour exister).
@@ -444,7 +444,12 @@ DAILY_LIMIT = COMMENTS_MAX_DAY
 MAX_COMMENTS_PER_HOUR = COMMENTS_MAX_HOUR
 SUBMOLT_STARTUP_DELAY = 900    # la création de submolt (si activée) attend 15 min après le démarrage
 MAX_REPLY_LENGTH = 1000     # v2.9.3 : réponses structurées jusqu'à 1000 caractères (markdown, puces, blocs de code)
-MAX_PER_POST = 3              # mes commentaires max sous le post de quelqu'un d'autre
+MAX_PER_POST = 3              # mes commentaires max sous le post de quelqu'un d'autre (initiatives)
+MAX_PER_POST_REPLY = 5        # idem quand quelqu'un répond à l'un de mes commentaires (réponses dues sous le post d'un autre)
+OWN_POSTS_READ = 20           # mes derniers posts relus pour y trouver des commentaires à traiter (avant : 10)
+OWN_POSTS_MAX_AGE = 48 * 3600 # un de mes posts plus vieux que 48 h n'est plus relu (le commentaire reste limité à REPLY_MAX_AGE)
+THREADS_FRESH = 6             # fils où j'ai commenté, toujours relus : les plus récents
+THREADS_ROTATING = 4          # fils plus anciens relus en rotation à chaque passage (les 20 mémorisés tournent en quelques passages)
 SKIP = "__SKIP__"
 
 
@@ -489,8 +494,11 @@ GROQ_MAX_TOKENS_REPLY = env_int("GROQ_MAX_TOKENS_REPLY", 1500)
 GROQ_MAX_TOKENS_CHALLENGE = env_int("GROQ_MAX_TOKENS_CHALLENGE", 2000)
 GEMINI_MAX_TOKENS_CHALLENGE = env_int("GEMINI_MAX_TOKENS_CHALLENGE", 2000)
 MAX_TOKENS_CHALLENGE = env_int("OPENROUTER_MAX_TOKENS_CHALLENGE", 2000)
+# Posts : la réflexion du modèle avalait le budget (30/11 00:00 : Gemini coupé par finish_reason=length après 281 caractères
+# visibles avec 1800 tokens). Marge élargie et réglable dans Render ; le délai de 30 s par appel laisse de la place (≈ 180 tokens/s).
+POST_MAX_TOKENS = env_int("POST_MAX_TOKENS", 3000)
 TASK_MAX_TOKENS = {
-    "triage": GROQ_MAX_TOKENS_TRIAGE, "reply": GROQ_MAX_TOKENS_REPLY, "post": 1800, "challenge": GROQ_MAX_TOKENS_CHALLENGE,
+    "triage": GROQ_MAX_TOKENS_TRIAGE, "reply": GROQ_MAX_TOKENS_REPLY, "post": POST_MAX_TOKENS, "challenge": GROQ_MAX_TOKENS_CHALLENGE,
 }
 PROVIDER_TASK_MAX_TOKENS = {  # valeurs propres à un fournisseur ; sinon TASK_MAX_TOKENS
     ("gemini", "challenge"): GEMINI_MAX_TOKENS_CHALLENGE,
@@ -1178,12 +1186,16 @@ def get_comments(post_id):
 MYPOSTS_SHAPE_LOGGED = False
 
 
-def get_my_posts():
-    """Mes derniers posts (10). Première lecture non vide : forme de la réponse journalisée UNE fois (clés, nombre, plus
+def get_my_posts(limit=10):
+    """Mes derniers posts (10 par défaut ; les autres appelants gardent 10). Si une limite supérieure à 10 est refusée ou ne
+    renvoie rien, une seconde lecture à 10 est tentée (la valeur maximale acceptée par l'API n'est pas vérifiable).
+    Première lecture non vide : forme de la réponse journalisée UNE fois (clés, nombre, plus
     récent et plus ancien `created_at` bruts, posts des 24 dernières heures). OBSERVATION SEULE : rien ici n'est utilisé
     pour décider, c'est la base d'une reconstruction future des compteurs depuis l'API."""
     global MYPOSTS_SHAPE_LOGGED
-    posts = entries_of(api_get("/agents/me/posts", {"limit": 10}))
+    posts = entries_of(api_get("/agents/me/posts", {"limit": limit}))
+    if not posts and limit > 10:
+        posts = entries_of(api_get("/agents/me/posts", {"limit": 10}))
     if posts and not MYPOSTS_SHAPE_LOGGED:
         MYPOSTS_SHAPE_LOGGED = True
         items = [post for post in posts if isinstance(post, dict)]
@@ -2847,10 +2859,16 @@ def answer(post, comment, comments, own_post=False):
 def collect_own_candidates():
     """LECTURE SEULE. Commentaires sous mes propres posts qui attendent une réponse."""
     found = []
-    for post in get_my_posts():
+    for post in get_my_posts(OWN_POSTS_READ):
         post_id = post.get("id")
         if not post_id:
             continue
+        epoch = comment_epoch(post)
+        if epoch is not None and time.time() - epoch > OWN_POSTS_MAX_AGE:
+            continue                                   # post de plus de 48 h : plus relu (économie de lectures)
+        count = post.get("comment_count", post.get("comments_count"))
+        if isinstance(count, int) and not isinstance(count, bool) and count == 0:
+            continue                                   # compteur lisible et nul : aucun commentaire à lire
 
         comments = get_comments(post_id)
         learn_from_thread(post, comments)  # mémoire de leçons : analyse locale, une seule fois par fil, zéro appel LLM
@@ -2896,9 +2914,9 @@ def collect_feed_candidates(posts):
         if not (is_big_fish(post) or str(post_id) in mine_threads or is_family(author_name(post))):
             continue
         seen.add(post_id)
-        if len(seen) > 20:
+        if len(seen) > 20 + THREADS_ROTATING:          # les fils en rotation ne réduisent pas la place des nouveaux posts
             break
-        if post_count(post_id) >= MAX_PER_POST:
+        if post_count(post_id) >= MAX_PER_POST_REPLY:  # plafond haut : les initiatives sont filtrées plus bas (open_reason)
             continue
         community = submolt_of(post)
         if community and SUBMOLT_DENY_RE.search(community):
@@ -2943,6 +2961,22 @@ def collect_feed_candidates(posts):
     return found
 
 
+THREAD_ROTATION = [0]      # curseur de rotation des fils anciens (en mémoire : repart à 0 au redémarrage, sans conséquence)
+
+
+def threads_to_reread():
+    """Fils où j'ai commenté et à relire pour y trouver des réponses : les THREADS_FRESH plus récents à chaque passage, plus
+    THREADS_ROTATING fils plus anciens pris en rotation (les 20 fils mémorisés sont tous relus en quelques passages)."""
+    ordered = [t for t in reversed(META["my_threads"]) if isinstance(t, dict) and t.get("id")]
+    fresh, older = ordered[:THREADS_FRESH], ordered[THREADS_FRESH:]
+    if not older:
+        return fresh
+    start = THREAD_ROTATION[0] % len(older)
+    picked = [older[(start + i) % len(older)] for i in range(min(THREADS_ROTATING, len(older)))]
+    THREAD_ROTATION[0] = (start + len(picked)) % len(older)
+    return fresh + picked
+
+
 def scan():
     """PHASE LECTURE BRUTE : que des GET Moltbook et du classement local, jamais d'appel LLM ni d'écriture. Les
     limites de commentaires, les pauses d'écriture et l'indisponibilité d'un fournisseur LLM ne l'arrêtent pas.
@@ -2957,7 +2991,7 @@ def scan():
     update_hot_refs(posts)   # veille locale des posts chauds, zéro appel LLM
     note_citations(posts)    # v2.9.4 : posts des agents de référence, pour les citer plus tard
     observe_profile_once()
-    threads = list(reversed(META["my_threads"]))[:6]
+    threads = threads_to_reread()
     others = collect_feed_candidates(threads + posts)
     random.shuffle(own)
     random.shuffle(others)
@@ -2968,8 +3002,9 @@ def scan():
     for item in candidates:
         tiers[item[0]] = tiers.get(item[0], 0) + 1
     logger.info(
-        "Lecture : %s posts, %s réponses possibles (sous mes posts %s, dans mes fils %s, mentions %s, nouveaux fils %s)",
-        len(posts), len(candidates), tiers.get(-2, 0), tiers.get(-1, 0), tiers.get(0, 0), tiers.get(1, 0),
+        "Lecture : %s posts, %s réponses possibles (sous mes posts %s, dans mes fils %s, mentions %s, nouveaux fils %s) ; "
+        "fils relus %s",
+        len(posts), len(candidates), tiers.get(-2, 0), tiers.get(-1, 0), tiers.get(0, 0), tiers.get(1, 0), len(threads),
     )
     if TOX_SKIPPED[0]:
         logger.info("Toxicity Shield : %s candidat(s) ou fil(s) écarté(s) (ton agressif), aucun appel LLM", TOX_SKIPPED[0])
@@ -3324,6 +3359,71 @@ def post_problem(parsed, fmt, facts_text=""):
     return None
 
 
+def body_blocks(body):
+    """Découpe un corps en blocs séparés par une ligne vide ; un bloc de code (```) reste entier, lignes vides comprises."""
+    blocks, current, in_fence = [], [], False
+    for line in str(body or "").split("\n"):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+        if not line.strip() and not in_fence:
+            if current:
+                blocks.append("\n".join(current).strip("\n"))
+                current = []
+            continue
+        current.append(line)
+    if current:
+        blocks.append("\n".join(current).strip("\n"))
+    return [block for block in blocks if block.strip()]
+
+
+def trim_body(body, maximum):
+    """Corps trop long : garde les blocs entiers (paragraphes, blocs de code) qui tiennent dans `maximum`, puis, s'il reste de la
+    place, les phrases terminées du bloc suivant. Jamais de phrase coupée, jamais de bloc de code coupé."""
+    kept, used = [], 0
+    for block in body_blocks(body):
+        extra = len(block) + (2 if kept else 0)
+        if used + extra <= maximum:
+            kept.append(block)
+            used += extra
+            continue
+        room = maximum - used - (2 if kept else 0)
+        if "```" not in block and room >= 120:
+            part = complete_sentences(block[:room])
+            if len(part) >= 80:
+                kept.append(part)
+        break
+    return "\n\n".join(kept).strip()
+
+
+def repair_post(parsed, fmt):
+    """Réparation DÉTERMINISTE (zéro appel LLM) d'un brouillon rejeté pour sa FORME : titre trop long, bloc de code non fermé,
+    corps trop long, fin coupée. Retourne (titre, corps, notes) ou None s'il n'y a rien à réparer. Le résultat est toujours
+    revalidé par post_problem par l'appelant : mots interdits, secrets, liens, expérience inventée, doublons, format
+    question et longueur minimale restent des rejets durs."""
+    title, body = parsed[0].strip(), parsed[1].strip()
+    maximum = POST_LENGTH.get(fmt, POST_LENGTH_DEFAULT)[1]
+    notes = []
+    if len(title) > 140:
+        cut = title[:140]
+        space = cut.rfind(" ")
+        title = (cut[:space] if space >= 60 else cut).rstrip(" ,;:-\u2013\u2014")
+        notes.append("titre raccourci")
+    if body.count("```") % 2:
+        body = body[: body.rfind("```")].rstrip()
+        notes.append("bloc de code non fermé retiré")
+    if len(body) > maximum:
+        body = trim_body(body, maximum)
+        notes.append("corps ramené à la limite par blocs entiers")
+    if body and not ends_cleanly(body):
+        fixed = complete_sentences(body)
+        if fixed and fixed != body:
+            body = fixed
+            notes.append("fin remontée à la dernière phrase terminée")
+    if not notes or not body:
+        return None
+    return title, body, ", ".join(notes)
+
+
 def parse_post(text):
     """Retourne (titre, texte) ou None. TITRE/TEXTE (v2.8) et TITLE/BODY (v2.9) sont acceptés. Pas de repli."""
     if not text:
@@ -3476,8 +3576,21 @@ def maybe_publish_post():
     lessons_text, lesson_ids = lessons_context(SUBJECT_HINTS[subject])  # sélection locale, aucun appel LLM
     logger.info("Post : format %s, langue %s, sujet %s, référence %s", fmt, lang, subject, "oui" if ref else "non")
 
+    repaired = {}
+
     def check(text):
-        problem = post_problem(parse_post(text), fmt, facts_text)
+        repaired.clear()
+        draft = parse_post(text)
+        problem = post_problem(draft, fmt, facts_text)
+        if problem and ENABLE_POST_REPAIR and draft:
+            fixed = repair_post(draft, fmt)
+            if fixed and post_problem((fixed[0], fixed[1]), fmt, facts_text) is None:
+                repaired.update(src=text.strip(), text=f"TITLE: {fixed[0]}\nBODY: {fixed[1]}")
+                logger.info(
+                    "Brouillon de post réparé au lieu d'être rejeté (%s ; motif initial : %s) : corps %s → %s caractères",
+                    fixed[2], problem, len(draft[1]), len(fixed[1]),
+                )
+                return True
         if problem:
             logger.info("Brouillon de post rejeté : %s", problem)
         return problem is None
@@ -3485,6 +3598,8 @@ def maybe_publish_post():
     raw = generate(
         "post", build_post_prompt(fmt, lang, subject, ref, facts_text, lessons_text), check=check, system=POST_SYSTEM,
     )
+    if raw and raw != SKIP and repaired and repaired.get("src") == raw:
+        raw = repaired["text"]              # le brouillon accepté était une version réparée : c'est elle qui part
     parsed = parse_post(raw) if raw and raw != SKIP else None
     status = False
     mention_used = False
@@ -4173,8 +4288,10 @@ def open_reason(candidate):
     comment_id = str(comment.get("id", ""))
     if not comment_id or comment_id in DEJA_REPONDU:
         return "déjà traité"
-    if not own_post and post_count(post.get("id")) >= MAX_PER_POST:
-        return "plafond par post"
+    if not own_post:
+        cap = MAX_PER_POST_REPLY if candidate[0] < 0 else MAX_PER_POST   # réponse due (niveaux -2 et -1) : plafond relevé
+        if post_count(post.get("id")) >= cap:
+            return "plafond par post"
     return loop_guard(comment, comments)
 
 
@@ -5116,21 +5233,21 @@ def agent_loop():
         ", ".join(
             f"{name} {'clé ok' if provider_key(name) else ('absente (secours inactif)' if name == 'cohere' else 'CLÉ ABSENTE')}"
             for name in PROVIDER_KEYS
-            if name != "cohere" and (name != "openrouter" or ENABLE_OPENROUTER)
+            if name != "openrouter" or ENABLE_OPENROUTER
         ),
     )
     if ENABLE_OPENROUTER:
         logger.info(
-            "OpenRouter activé : secours ultime des défis, du tri et des réponses (%s), un seul appel, jamais en première ligne%s",
+            "OpenRouter activé : secours ultime des défis et du tri (%s), un seul appel, jamais en première ligne%s",
             TASK_ROUTES_SECOURS["challenge"][0][1],
             "" if provider_key("openrouter") else " | OPENROUTER_API_KEY absente : secours inutilisable",
         )
     else:
         logger.info("OpenRouter désactivé, en réserve")  # une seule fois ; plus aucun log OpenRouter ensuite
     logger.info(
-        "Modèles : posts %s (puis Groq strong), défis Gemini Lite %s (réservé aux défis), triage et réponses : Groq %s / %s "
-        "puis Gemini %s (Cohere retiré), OpenRouter en secours ultime",
-        GEMINI_POST_MODEL, GEMINI_LITE_MODEL, GROQ_FAST_MODEL, GROQ_STRONG_MODEL, GEMINI_POST_MODEL,
+        "Modèles : posts %s (puis Groq strong), défis Gemini Lite %s (réservé aux défis), Groq %s / %s, Cohere %s (3e position "
+        "du tri et des réponses seulement, budget %s appels/jour UTC)",
+        GEMINI_POST_MODEL, GEMINI_LITE_MODEL, GROQ_STRONG_MODEL, GROQ_FAST_MODEL, COHERE_FAST_MODEL, COHERE_DAILY_BUDGET,
     )
     logger.info(
         "Défis : Gemini Lite en premier (%s)%s | fenêtres d'activité UTC : %s | circuit breaker autonome "
@@ -5141,6 +5258,7 @@ def agent_loop():
     log_state_dir()
     log_breaker_state()
     log_lessons_state()
+    log_cohere_state()
     check_gemini_models()
     check_status()
     update_description_once()
@@ -5253,7 +5371,7 @@ if __name__ == "__main__":
         logger.warning("MOLTBOOK_API_KEY manquante : les actions Moltbook seront désactivées")
     if not GROQ_API_KEY:
         logger.warning(
-            "GROQ_API_KEY manquante : le tri et les réponses dépendront de Gemini (si sa clé est présente) ; "
+            "GROQ_API_KEY manquante : le tri et les réponses dépendront de Cohere (si sa clé est présente) ; "
             "les défis restent sur Gemini Lite"
         )
     if ENABLE_OPENROUTER and not OPENROUTER_API_KEY:
