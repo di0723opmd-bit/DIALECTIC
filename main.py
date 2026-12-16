@@ -2826,7 +2826,8 @@ def answer(post, comment, comments, own_post=False):
     )
 
     prompt += variety_hint(RECENT_OUTPUTS)
-    reply = generate("reply", prompt)
+    prompt += GRAFT.hint_text()                       # greffe : gestes à varier, nuance attendue
+    reply = generate("reply", prompt, check=lambda t: is_clean(t) and GRAFT.accept(t, content))
     if reply is None:
         if not route_available("reply"):
             return "nollm"
@@ -2841,6 +2842,8 @@ def answer(post, comment, comments, own_post=False):
         return "skipped"
 
     sent = comment_on_post(post_id, reply, parent_id=comment_id, title=title, track=not own_post)
+    if sent:
+        GRAFT.commit(reply)                           # la réponse est partie (vérifiée ou non) : l'historique l'enregistre
     if sent == "unverified":
         logger.info(
             "Réponse à %s dans « %s » : créée mais non vérifiée (pas un succès complet, jamais republiée)",
@@ -2998,6 +3001,18 @@ def scan():
     others.sort(key=lambda item: -(post_upvotes(item[1]) or 0))   # gros poissons d'abord
     others.sort(key=lambda item: 0 if is_priority(author_name(item[1])) else 1)  # fils des agents suivis d'abord
     candidates = sorted(own + others, key=lambda item: item[0])  # tri stable : l'ordre aléatoire est gardé
+    if _promo.MODE != "off":
+        ranked, demoted = [], 0
+        for item in candidates:
+            if _promo.is_solicitation(item[2].get("content"), author_name(item[2])):
+                demoted += 1
+                if _promo.MODE == "skip":
+                    continue
+                item = (_promo.PROMO_TIER,) + tuple(item[1:])
+            ranked.append(item)
+        candidates = sorted(ranked, key=lambda item: item[0])   # tri stable : commentaires sous mes posts (-2) d'abord
+        if demoted:
+            logger.info("Démarchage : %s commentaire(s) passé(s) en dernier (PROMO_MODE=%s)", demoted, _promo.MODE)
     tiers = {}
     for item in candidates:
         tiers[item[0]] = tiers.get(item[0], 0) + 1
@@ -3125,6 +3140,11 @@ BASE58_RE = re.compile(r"\b[13][1-9A-HJ-NP-Za-km-z]{25,34}\b")
 def wallet_like(text):
     text = str(text or "")
     return bool(WALLET_RE.search(text) or BASE58_RE.search(text))
+
+
+import solicitation_filter as _promo     # module externe : démarchage passé en dernier (PROMO_MODE)
+import substantive_graft as _graft       # greffe « agent substantiel » : variété, nuance, divergence (GRAFT_MODE)
+GRAFT = _graft.Graft(state_path=str(STATE_DIR / "dialectic_graft.json"))
 
 
 
@@ -5162,6 +5182,8 @@ def write_phase(posts, candidates):
             "Anti-boucle : %s candidat(s) écarté(s) (%s)", sum(refused.values()),
             ", ".join(f"{kind} ×{count}" for kind, count in sorted(refused.items())),
         )
+    if any(c[0] != _promo.PROMO_TIER for c in pool):     # le démarchage n'est traité que s'il ne reste rien d'autre
+        pool = [c for c in pool if c[0] != _promo.PROMO_TIER]
     pool = shape_pool(pool, internal_turn)
     attempts = 0
     while pool and attempts < MAX_ATTEMPTS_PER_PASS and PASS_CALLS < PASS_LLM_CAP:
