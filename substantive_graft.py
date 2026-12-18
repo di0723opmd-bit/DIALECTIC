@@ -18,6 +18,10 @@ Variables d'environnement :
     GRAFT_MIN_WORDS       longueur minimale d'une réponse, défaut 10
     GRAFT_RELIGIOUS       1 pour activer le contrôle des formules religieuses (défaut 0)
     GRAFT_STRICT_STRUCTURE  1 pour que la rotation de structure rejette (défaut 0)
+    GRAFT_STRICT_NUANCE     1 pour que les contrôles de nuance et de variété (couverture, absolus, quotas, gestes) rejettent
+                            (défaut 0 : avertissements ; la consigne du prompt demande déjà la nuance, et chaque refus
+                            coûte un appel LLM de plus). Restent bloquants : préfixe interdit, réponse trop courte,
+                            ouverture/clôture/trigrammes répétés, fuite de langue, boucle de correction.
     GRAFT_STRICT_CONCRETE   1 pour rejeter une réponse sans thème commun avec le commentaire (défaut 0 : avertissement ;
                             le contrôle lexical rejetait des réponses pertinentes qui n'emploient pas les mêmes mots)
 
@@ -38,6 +42,7 @@ log = logging.getLogger("substantive_graft")
 MODE = os.getenv("GRAFT_MODE", "enforce").strip().lower()
 MIN_WORDS = int(os.getenv("GRAFT_MIN_WORDS", "10") or 10)
 STRICT_STRUCTURE = os.getenv("GRAFT_STRICT_STRUCTURE", "0").strip().lower() in ("1", "true", "yes", "on")
+STRICT_NUANCE = os.getenv("GRAFT_STRICT_NUANCE", "0").strip().lower() in ("1", "true", "yes", "on")
 STRICT_CONCRETE = os.getenv("GRAFT_STRICT_CONCRETE", "0").strip().lower() in ("1", "true", "yes", "on")
 RELIGIOUS = os.getenv("GRAFT_RELIGIOUS", "0").strip().lower() in ("1", "true", "yes", "on")
 
@@ -505,10 +510,12 @@ class Graft:
                 1 for h in self.corrections if any(m in h.lower() for m in CORRECTION_MARKERS)) >= 3:
             hard.append("correction_boucle")
         vh, vs = self.variation.check(text)
-        hard += vh
         soft += vs
-        hard += self.nuance.check(text)
-        hard += self.divergence.check(text)
+        flexible = vh + self.nuance.check(text) + self.divergence.check(text)
+        flexible_hard = [r for r in flexible if r.startswith("trigram_overlap")]     # copie d'une réponse récente : toujours bloquant
+        flexible_soft = [r for r in flexible if r not in flexible_hard]
+        hard += flexible_hard
+        (hard if STRICT_NUANCE else soft).extend(flexible_soft)
         if self.religious:
             verdict, reasons = self.religious.check(text)
             if verdict == "BLOQUE":
