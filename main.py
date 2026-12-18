@@ -149,7 +149,7 @@ def env_on(name):
     return os.getenv(name, "True").strip().lower() in ("1", "true", "yes", "on")
 
 
-ENABLE_KARMA_TRACKER = env_on("ENABLE_KARMA_TRACKER")            # 1  formats de posts pondérés par leurs upvotes
+ENABLE_KARMA_TRACKER = os.getenv("ENABLE_KARMA_TRACKER", "False").strip().lower() in ("1", "true", "yes", "on")            # 1  formats de posts pondérés par leurs upvotes
 ENABLE_THREAD_SNIPER = env_on("ENABLE_THREAD_SNIPER")            # 2  premier commentaire sur les posts frais des agents de référence
 ENABLE_SOLVER_DICT = env_on("ENABLE_SOLVER_DICT")                # 3  solveur local : nombres en lettres
 ENABLE_REPLY_HIJACK = env_on("ENABLE_REPLY_HIJACK")              # 4  s'inviter dans un débat entre deux agents de référence
@@ -167,7 +167,7 @@ ENABLE_TIME_CAPSULE = env_on("ENABLE_TIME_CAPSULE")              # 15 prédictio
 ENABLE_POST_REPAIR = env_on("ENABLE_POST_REPAIR")                # réparation déterministe d'un brouillon de post rejeté pour sa forme (zéro appel LLM)
 ENABLE_INTERNAL_TARGETING = env_on("ENABLE_INTERNAL_TARGETING")      # S1 ciblage des frères (ratio interne / externe)
 ENABLE_TRIO_SUBMOLT = env_on("ENABLE_TRIO_SUBMOLT")                  # S2 abonnement au submolt commun du Quartet
-ENABLE_BIG_FISH_FILTER = env_on("ENABLE_BIG_FISH_FILTER")            # S3 seuls les posts au-dessus de la moyenne des upvotes
+ENABLE_BIG_FISH_FILTER = os.getenv("ENABLE_BIG_FISH_FILTER", "False").strip().lower() in ("1", "true", "yes", "on")            # S3 seuls les posts au-dessus de la moyenne des upvotes
 ENABLE_NEW_ACCOUNT_LIMITS = env_on("ENABLE_NEW_ACCOUNT_LIMITS")      # S4 limites du Quartet pour les premières 24 h
 ENABLE_API_WATCHDOG = env_on("ENABLE_API_WATCHDOG")              # 16 alerte mesurée sur les anomalies de l'API Moltbook
 
@@ -415,6 +415,7 @@ ACTIVE_WINDOWS = ((0, 17),)   # 00h00 à 17h00 UTC
 # priorité sur les commentaires du tour). Hors de ces créneaux mais en fenêtre d'activité : commentaires seulement.
 POST_WINDOWS = ((0, 4), (4, 8), (8, 12), (12, 16))   # sous-ensemble de 00-17 UTC : 4 x 5 = 20 posts par jour
 POST_WINDOW_MAX = 5            # posts par fenêtre : 4 fenêtres x 5 = 20 par jour, répartis sur la journée
+POST_MAX_AGE = int(float(os.getenv("POST_MAX_AGE_HOURS", "24") or 24) * 3600)   # post d'un autre plus vieux : ignoré
 COMMENT_MAX_AGE = 3 * 3600     # v2.9.3 : commentaire de nouveau fil plus vieux que 3 h : fil refroidi, on n'y répond plus
 REPLY_MAX_AGE = 24 * 3600      # réponse à moi ou sous mes posts : 24 h au plus
 # Circuit breaker sur les échecs de défi consécutifs (réponse refusée, non envoyée, Gemini Lite en erreur, défi expiré).
@@ -2640,6 +2641,11 @@ def run_route(route, task, system, user, accept=None, prose=False):
             log_call(task, provider, model, False, f"réponse vide, finish_reason={finish}", wait)
             continue
         if accept is not None and not accept(text):
+            if GRAFT_REJECT[0]:                 # refus de la greffe : on passe au modèle suivant, sans cooldown ni échec compté
+                GRAFT_REJECT[0] = False
+                logger.info("LLM %s/%s [%s] brouillon refusé par la greffe : modèle suivant, sans cooldown",
+                            provider, model, task)
+                continue
             wait = fail_wait(provider, MODEL_COOLDOWN)
             note_failure(provider, model, wait, whole_provider=False)
             if provider == "cohere":
@@ -2827,7 +2833,7 @@ def answer(post, comment, comments, own_post=False):
 
     prompt += variety_hint(RECENT_OUTPUTS)
     prompt += GRAFT.hint_text()                       # greffe : gestes à varier, nuance attendue
-    reply = generate("reply", prompt, check=lambda t: is_clean(t) and GRAFT.accept(t, content))
+    reply = generate("reply", prompt, check=lambda t: graft_check(t, content))
     if reply is None:
         if not route_available("reply"):
             return "nollm"
@@ -2916,6 +2922,9 @@ def collect_feed_candidates(posts):
         # Gros poissons : fils où je suis déjà (réponses dues) et posts des frères passent ; le reste doit dépasser la moyenne.
         if not (is_big_fish(post) or str(post_id) in mine_threads or is_family(author_name(post))):
             continue
+        if POST_MAX_AGE > 0 and stale(post, POST_MAX_AGE) and str(post_id) not in mine_threads \
+                and not is_family(author_name(post)):
+            continue                                   # vieux fil (même très voté) : on n'y revient pas
         seen.add(post_id)
         if len(seen) > 20 + THREADS_ROTATING:          # les fils en rotation ne réduisent pas la place des nouveaux posts
             break
@@ -3145,6 +3154,17 @@ def wallet_like(text):
 import solicitation_filter as _promo     # module externe : démarchage passé en dernier (PROMO_MODE)
 import substantive_graft as _graft       # greffe « agent substantiel » : variété, nuance, divergence (GRAFT_MODE)
 GRAFT = _graft.Graft(state_path=str(STATE_DIR / "dialectic_graft.json"))
+GRAFT_REJECT = [False]     # vrai quand le dernier refus vient de la greffe (le modèle n'y est pour rien : pas de cooldown)
+
+
+def graft_check(text, comment):
+    GRAFT_REJECT[0] = False
+    if not is_clean(text):
+        return False
+    if GRAFT.accept(text, comment):
+        return True
+    GRAFT_REJECT[0] = True
+    return False
 
 
 
@@ -3358,8 +3378,10 @@ def post_problem(parsed, fmt, facts_text=""):
         return "salutation ou question personnelle"
     if "donnees_externes" in both or f"you are {AGENT_NAME.lower()}" in both:
         return "fuite de consigne"
-    if has_secret(f"{title}\n{body}") or wallet_like(f"{title}\n{body}"):
-        return "donnée sensible, lien ou portefeuille"
+    if has_secret(f"{title}\n{body}"):
+        return "donnée sensible, lien ou portefeuille (détecteur secret/lien)"
+    if wallet_like(f"{title}\n{body}"):
+        return "donnée sensible, lien ou portefeuille (détecteur portefeuille)"
     if "@" in prose.lower() or "@" in low_title or re.search(r"^\s*#", prose, flags=re.M) or title.startswith("#"):
         return "mention ou titre markdown"
     if fmt != "ledger" and INVENTED_RE.search(f"{low_title}\n{prose.lower()}"):
@@ -3941,7 +3963,8 @@ def weighted_sample(items, weights, k):
 
 
 def pick_sort():
-    return random.choice(("hot", "top")) if TOP_SORT_OK[0] else "hot"
+    top = os.getenv("FEED_TOP_SORT", "False").strip().lower() in ("1", "true", "yes", "on")
+    return random.choice(("hot", "top")) if (top and TOP_SORT_OK[0]) else "hot"
 
 
 def fetch_listing(path, params):
